@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+case "$1" in
+list) echo '{"preview":{"text":"string"},"fetch":{"url":"string"}}'; exit 0 ;;
+call) if [ "$2" = preview ]; then
+        jq -er '.text | select(type=="string" and length<=524288)' | ucode /etc/podkop-mini/merge.uc --preview 2>/dev/null || echo '{"error":"invalid"}'
+        exit
+      fi
+      [ "$2" = fetch ] || exit 1 ;;
+*) exit 1 ;;
+esac
+deny() { echo '{"error":"invalid_or_unavailable"}'; exit 0; }
+url=$(jq -er '.url | select(type=="string" and length<=4096 and (explode|min>=33))' 2>/dev/null) || deny
+printf '%s\n' "$url" | grep -q '[[:space:]"\\]' && deny
+printf '%s\n' "$url" | grep -Eq '^https://[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,63}(:[0-9]{1,5})?(/[^#]*)?$' || deny
+authority=$(printf '%s' "$url" | cut -d/ -f3)
+host=$(printf '%s' "$authority" | cut -d: -f1)
+port=$(printf '%s' "$authority" | cut -s -d: -f2)
+[ -n "$port" ] || port=443
+ip=$(dig +time=2 +tries=1 +short @1.1.1.1 "$host." A | awk -F. 'NF==4 && /^[0-9.]+$/ {print;exit}')
+[ -n "$ip" ] || deny
+case "$ip" in
+0.*|10.*|127.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|192.168.*|192.0.*|192.88.99.*|198.1[89].*|198.51.100.*|203.0.113.*|100.6[4-9].*|100.[789]?.*|100.1[01]?.*|100.12[0-7].*|22[4-9].*|23?.*|24?.*|25?.*) deny ;;
+esac
+umask 077
+file=$(mktemp /tmp/podkop-sub.XXXXXX)
+trap 'rm -f "$file"' EXIT
+code=$(printf 'url = "%s"\n' "$url" | curl -q -fs --ipv4 --globoff --noproxy '*' --proto '=https' --max-filesize 524288 --connect-timeout 4 --max-time 10 --resolve "$host:$port:$ip" -A 'v2rayN/7.0' -o "$file" -w '%{http_code}' -K -) || deny
+[ "$code" = 200 ] || deny
+printf '{"data":"'
+base64 -w 0 "$file"
+printf '"}\n'

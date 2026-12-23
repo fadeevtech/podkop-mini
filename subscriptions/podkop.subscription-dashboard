@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+control=/etc/podkop-mini/dashboard-control
+case "$1" in
+list) echo '{"status":{},"select":{"id":"string","revision":"string"},"auto":{},"refresh":{}}' ;;
+call)
+    case "$2" in
+    status|auto) exec "$control" "$2" ;;
+    select)
+        input=$(cat)
+        id=$(printf '%s' "$input" | jq -er '.id | select(type=="string")')
+        revision=$(printf '%s' "$input" | jq -er '.revision | select(type=="string")')
+        exec "$control" select "$id" "$revision" ;;
+    refresh)
+        reply=$("$control" refresh)
+        if [ "$reply" = '{"ok":true}' ]; then
+            /etc/podkop-mini/schedule </dev/null >/dev/null 2>&1 &
+        fi
+        printf '%s\n' "$reply" ;;
+    esac ;;
+esac

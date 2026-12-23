@@ -1,0 +1,276 @@
+#!/bin/sh
+set -eu
+umask 077
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+dir=/etc/podkop-mini
+state=/tmp/podkop-subscriptions
+# Cron starts a single minute of work. Never hold the lock between checks.
+if [ "${1:-}" = cron ]; then
+    start=$(date +%s)
+    "$0" tick || logger -t subscriptions 'Minute tick failed'
+    [ "$(uci -q get podkop.main.sub_failover || true)" = 1 ] || exit 0
+    [ "$(uci -q get podkop.main.proxy_config_type || true)" = subscription ] || exit 0
+    for offset in 15 30 45; do
+        waitfor=$((start+offset-$(date +%s)))
+        [ "$waitfor" -gt 0 ] && [ "$waitfor" -le 15 ] || continue
+        sleep "$waitfor"
+        "$0" quick || logger -t subscriptions 'Health check failed'
+    done
+    exit 0
+fi
+quick=false
+if [ "${1:-}" = quick ]; then quick=true; fi
+mkdir -p "$state"
+exec 9>"$state/lock"
+flock -n 9 || exit 0
+get() { uci -q get "podkop.main.$1" || true; }
+running(){ pidof sing-box >/dev/null && nft list table inet PodkopTable >/dev/null 2>&1; }
+ready(){
+    podkop clash_api get_proxies 2>/dev/null | jq -e '.proxies["main-out"].type=="Selector"' >/dev/null
+}
+wait_running(){
+    for i in $(seq 1 30); do
+        if running; then
+            if [ "$(get proxy_config_type)" != subscription ] || ready; then return 0; fi
+        fi
+        sleep 1
+    done
+    return 1
+}
+now=$(date +%s)
+restart_if_due(){
+    frequency=$(get service_restart)
+    case "$frequency" in daily|weekly) ;; *) return 1;; esac
+    time=$(get service_restart_time)
+    [ -n "$time" ] || return 1
+    # Look back across midnight, including ticks skipped because of a busy lock.
+    offset=0
+    while [ "$offset" -le 15 ]; do
+        slot=$(date -d "@$((now-offset*60))" '+%F %w %H:%M')
+        if [ "${slot##* }" = "$time" ]; then break; fi
+        offset=$((offset+1))
+    done
+    [ "$offset" -le 15 ] || return 1
+    day=${slot#* }; day=${day%% *}
+    [ "$frequency" != weekly ] || [ "$day" = "$(get service_restart_day)" ] || return 1
+    today=${slot%% *}
+    [ "$(cat "$state/service-restart-date" 2>/dev/null || true)" != "$today" ] || return 1
+    [ -z "$(uci changes podkop)" ] || return 1
+    if [ "$(cat "$state/retry" 2>/dev/null || true)" != "$today $time" ]; then
+        running || return 1
+    fi
+    echo "$today $time" >"$state/retry"
+    if /etc/init.d/podkop restart >/dev/null 2>&1 9>&- && wait_running; then
+        echo "$today" >"$state/service-restart-date"
+        rm -f "$state/retry"
+        logger -t podkop-schedule 'Scheduled Podkop restart'
+    else
+        logger -t podkop-schedule 'Scheduled restart failed, retry within 15 minutes'
+    fi
+    return 0
+}
+if ! "$quick" && restart_if_due; then exit 0; fi
+[ "$(get proxy_config_type)" = subscription ] && [ "$(get connection_type)" = proxy ] || exit 0
+[ -z "$(uci changes podkop)" ] || exit 0
+running || exit 0
+digest(){ sha256sum /etc/config/podkop | cut -d' ' -f1; }
+revision(){ uci -c "$1" export podkop | sed '/^[[:space:]]*option shutdown_correctly /d' | sha256sum | cut -d' ' -f1; }
+unchanged(){ [ -z "$(uci changes podkop)" ] && [ "$(revision /etc/config)" = "$1" ]; }
+rev=$(digest)
+due(){
+    last=$(cat "$state/$1" 2>/dev/null || echo 0)
+    [ "$last" -gt "$now" ] || [ "$((now-last))" -ge "$(($2*60))" ]
+}
+stamp(){ echo "$now" >"$state/$1"; }
+d=$(mktemp -d "$state/job.XXXXXX")
+mkdir "$d/delta"
+trap 'rm -f "$d/delta/podkop"; rmdir "$d/delta"; rm -f "$d"/*; rmdir "$d" 2>/dev/null || true' EXIT
+probe(){
+    delay=$(podkop clash_api get_proxy_latency "main-$1-out" 5000 2>/dev/null |
+        jq -er '.delay | select(type=="number" and .>0)' 2>/dev/null) || return 0
+    echo "$delay $1" >>"$d/results"
+}
+measure(){
+    count=0
+    limit=$(get sub_parallel)
+    case "$limit" in 1|2|3|4|6) ;; *) limit=3;; esac
+    : >"$d/results"
+    while read -r id; do
+        probe "$id" &
+        count=$((count+1))
+        if [ $((count%limit)) -eq 0 ]; then
+            wait
+            if [ "$1" = check ] && [ -s "$d/results" ]; then break; fi
+        fi
+    done <"$d/ids"
+    wait
+}
+install_config(){
+    cp "$1" /etc/config/.sub-new && chmod 600 /etc/config/.sub-new &&
+      unchanged "$2" && mv /etc/config/.sub-new /etc/config/podkop || {
+         rm -f /etc/config/.sub-new
+         reason=conflict
+         return 1
+      }
+}
+refresh(){
+    reason=failed
+    cp /etc/config/podkop "$d/podkop" || return 1
+    cp "$d/podkop" "$d/original" || return 1
+    before=$(revision "$d")
+    get sub_url | jq -R '{url:.}' | /usr/libexec/rpcd/podkop.subscription call fetch |
+      jq -er '.data | select(type=="string")' | base64 -d >"$d/feed"
+    [ -s "$d/feed" ] || return 1
+    reason=invalid
+    oldpin=$("$dir/dashboard-control" pinned) || oldpin=
+    result=$(ucode "$dir/merge.uc" "$d" "${oldpin:-0}" 2>/dev/null) || return 1
+    case "$result" in
+      changed:*) newpin=${result#*:};;
+      '') echo unchanged >"$state/dashboard-refresh"; return 0;;
+      *) return 1;;
+    esac
+    uci -c "$d" -d ' ' get podkop.main.selector_proxy_links | tr ' ' '\n' >"$d/links"
+    [ -s "$d/links" ] || return 1
+    while IFS= read -r link; do
+        printf '%s' "$link" | sing-box tools decode-link --compact >/dev/null 2>&1 || return 1
+    done < "$d/links"
+    after=$(revision "$d")
+    install_config "$d/podkop" "$before" || return 1
+    reason=offline
+    if /etc/init.d/podkop restart >/dev/null 2>&1 9>&- && wait_running; then
+        keep=$(get sub_keep)
+        awk -v keep=",$keep," '!index(keep, "," NR ","){print NR}' "$d/links" >"$d/ids"
+        measure check
+        unchanged "$after" || { reason=conflict; return 1; }
+        if [ -s "$d/results" ]; then
+            if [ "$newpin" -gt 0 ]; then
+                link=$(sed -n "${newpin}p" "$d/links")
+                printf '%s' "${link%%#*}" | sha256sum | cut -d' ' -f1 >"$dir/dashboard-pin.new" &&
+                    mv "$dir/dashboard-pin.new" "$dir/dashboard-pin" || return 1
+            elif [ -n "$oldpin" ]; then
+                rm -f "$dir/dashboard-pin" "$dir/dashboard-pin.label"
+            fi
+            rev=$(digest)
+            echo 0 >"$state/ping"
+            echo updated >"$state/dashboard-refresh"
+            logger -t subscriptions 'Updated and verified Podkop server list'
+            return 0
+        fi
+    fi
+    install_config "$d/original" "$after" || return 1
+    /etc/init.d/podkop restart >/dev/null 2>&1 9>&- && wait_running || reason=rollback_failed
+    logger -t subscriptions 'Rolled back failed subscription update'
+    return 1
+}
+if ! "$quick"; then
+[ "$(cat "$state/revision" 2>/dev/null || true)" = "$rev" ] || {
+    if [ ! -s "$state/refresh" ]; then
+        last=$(cat "$dir/last-refresh" 2>/dev/null || echo 0)
+        if [ "$last" -gt 0 ]; then echo "$last" >"$state/refresh"; else
+            stamp refresh
+            echo "$now" >"$dir/last-refresh"
+        fi
+    fi
+    echo 0 > "$state/ping"
+    echo "$rev" > "$state/revision"
+}
+period=$(get sub_refresh)
+requested=false
+if [ -f "$state/dashboard-request" ]; then
+    rm -f "$state/dashboard-request"
+    requested=true
+fi
+case "$period" in
+15|30|60|180|360|720|1440) if due refresh "$period"; then requested=true; fi ;;
+esac
+if "$requested"; then
+    echo running >"$state/dashboard-refresh"
+    reason=failed
+    if [ -n "$(get sub_url)" ] && refresh; then
+        echo "$now" >"$dir/last-refresh.new"
+        mv "$dir/last-refresh.new" "$dir/last-refresh"
+        echo "$rev" > "$state/revision"
+    else
+        echo "$reason" >"$state/dashboard-refresh"
+        logger -t subscriptions "Refresh failed: $reason"
+        case "$reason" in conflict|rollback_failed) exit 1;; esac
+        rev=$(digest)
+    fi
+    stamp refresh
+    if [ "$(cat "$state/dashboard-refresh")" = failed ]; then
+        echo "$now" >"$dir/last-refresh"
+    fi
+fi
+fi
+pinned=
+if [ -s "$dir/dashboard-pin" ]; then
+    if "$quick"; then exit 0; fi
+    pinned=$("$dir/dashboard-control" pinned) || pinned=
+fi
+if [ -n "$pinned" ] && ready; then
+    active=$(podkop clash_api get_proxies | jq -r '.proxies["main-out"].now')
+    if [ "$active" != "main-$pinned-out" ]; then
+        podkop clash_api set_group_proxy main-out "main-$pinned-out" >/dev/null
+    fi
+fi
+interval=$(get sub_interval)
+case "$interval" in 1|3|5|10|30|60) ;; *) exit 0;; esac
+full=false
+if [ "$quick" = false ] && due ping "$interval"; then full=true; fi
+emergency=false
+if [ -z "$pinned" ] && [ "$(get sub_failover)" = 1 ]; then emergency=true; fi
+if ! "$full" && ! "$emergency"; then exit 0; fi
+get sub_ping | tr ',' '\n' | grep -Ex '([1-9]|[1-5][0-9]|6[0-4])' >"$d/eligible" || exit 0
+current=$(podkop clash_api get_proxies 2>/dev/null |
+    jq -er '.proxies["main-out"] | select(.type=="Selector") | .now | split("-") | select(length==3 and .[0]=="main" and .[2]=="out") | .[1] | tonumber | select(.>=1 and .<=64 and floor==.)') || exit 0
+if [ "$(head -1 "$state/identities" 2>/dev/null || true)" != "$rev" ]; then
+    # Compute once per configuration. A renamed link keeps its samples.
+    echo "$rev" >"$d/keys"
+    get selector_proxy_links | tr ' ' '\n' | while IFS= read -r link; do
+        printf '%s' "${link%%#*}" | sha256sum | cut -d' ' -f1
+    done >>"$d/keys"
+    mv "$d/keys" "$state/identities"
+fi
+tail -n +2 "$state/identities" >"$d/keys"
+history="$state/health.json"
+[ -s "$history" ] || echo '{}' >"$history"
+: >"$d/ids"
+if "$full"; then cp "$d/eligible" "$d/ids"; fi
+if "$emergency"; then
+    # On a possible third failure take fresh measurements of the alternatives.
+    if ! "$full" && jq -e --arg rev "$rev" '.revision==$rev and .failures>=2' "$history" >/dev/null; then
+        cp "$d/eligible" "$d/ids"
+    fi
+    grep -qx "$current" "$d/ids" || echo "$current" >>"$d/ids"
+fi
+measure all
+[ "$rev" = "$(digest)" ] && [ -z "$(uci changes podkop)" ] || exit 0
+margin=$(get sub_margin)
+case "$margin" in ''|*[!0-9]*|?????*) margin=30;; esac
+auto=false
+if "$full" && [ -z "$pinned" ] && [ "$(get sub_fastest)" = 1 ]; then auto=true; fi
+stable=false
+if [ "$(get sub_rank)" = stable ]; then stable=true; fi
+jq -e --arg revision "$rev" --argjson now "$now" --argjson active "$current" \
+   --argjson margin "$margin" --argjson emergency "$emergency" --argjson auto "$auto" \
+   --argjson stable "$stable" --argjson eligible "$(jq -s . "$d/eligible")" \
+   --rawfile keys "$d/keys" --rawfile probes "$d/ids" --rawfile answers "$d/results" \
+   -f "$dir/health.jq" "$history" >"$d/health"
+target=$(jq -r '.target // empty' "$d/health")
+if [ -n "$target" ]; then
+    # Respect a manual change made outside this scheduler while probes were running.
+    live=$(podkop clash_api get_proxies | jq -r '.proxies["main-out"].now')
+    if [ "$live" = "main-$current-out" ] && [ "$rev" = "$(digest)" ] &&
+        podkop clash_api set_group_proxy main-out "main-$target-out" | jq -e '.success==true' >/dev/null; then
+        jq --argjson now "$now" '.switched=$now | .failures=0' "$d/health" >"$d/selected"
+        mv "$d/selected" "$d/health"
+        logger -t subscriptions "Selected main-$target-out after HTTPS checks"
+    fi
+fi
+mv "$d/health" "$history"
+if "$full"; then
+    sort -n "$d/results" >"$state/results"
+    stamp ping
+fi
+stamp measured
+if [ -s "$d/results" ]; then stamp last-success; fi

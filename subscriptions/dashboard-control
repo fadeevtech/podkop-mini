@@ -1,0 +1,81 @@
+#!/bin/sh
+set -efu
+umask 077
+state=/tmp/podkop-subscriptions
+pin=/etc/podkop-mini/dashboard-pin
+mkdir -p "$state"
+
+get() { uci -q get "podkop.main.$1" || true; }
+digest() { sha256sum /etc/config/podkop | cut -d' ' -f1; }
+link_hash() { printf '%s' "${1%%#*}" | sha256sum | cut -d' ' -f1; }
+label_hash(){
+    case "$1" in
+      *'#'?*) printf '%s#%s' "${1%%:*}" "${1#*#}" | sha256sum | cut -d' ' -f1;;
+      *) echo -;;
+    esac
+}
+links() { get selector_proxy_links | tr ' ' '\n'; }
+find_pin() {
+    saved=$(cat "$pin" 2>/dev/null) || return 1
+    fallback=$(cat "$pin.label" 2>/dev/null || echo -)
+    i=0; match=; hits=0
+    while IFS= read -r link; do
+        i=$((i+1))
+        if [ "$(link_hash "$link")" = "$saved" ]; then echo "$i"; return 0; fi
+        if [ "$fallback" != - ] && [ "$(label_hash "$link")" = "$fallback" ]; then
+            match=$i; hits=$((hits+1))
+        fi
+    done <<EOF
+$(links)
+EOF
+    if [ "$hits" = 1 ]; then echo "$match"; fi
+}
+active() { [ "$(get connection_type)" = proxy ] && [ "$(get proxy_config_type)" = subscription ]; }
+switch() {
+    podkop clash_api set_group_proxy main-out "main-$1-out" | jq -e '.success == true' >/dev/null
+}
+
+case "$1" in
+status)
+    if ! active; then echo '{"enabled":false}'; exit; fi
+    revision=$(digest)
+    current=$(podkop clash_api get_proxies 2>/dev/null | jq -r '.proxies["main-out"].now // ""') || current=
+    labels=$(links | jq -Rn '[inputs | split("#") | .[1] // ""]')
+    history="$state/health.json"
+    [ -s "$history" ] || history=/dev/null
+    measured=$(cat "$state/measured" 2>/dev/null || echo 0)
+    [ "$revision" = "$(digest)" ] || { echo '{"error":"busy"}'; exit; }
+    successful=$(cat "$state/last-success" 2>/dev/null || echo 0)
+    jq -n --arg version "$(cat /etc/podkop-mini/version)" --argjson successful "$successful" --arg revision "$revision" --arg active "$current" --arg pin "$(find_pin)" --arg ping "$(get sub_ping)" \
+      --arg fastest "$(get sub_fastest)" --arg url "$(if [ -n "$(get sub_url)" ]; then echo 1; fi)" \
+      --arg refresh "$(cat "$state/dashboard-refresh" 2>/dev/null || true)" \
+      --argjson measured "$measured" --slurpfile health "$history" --arg rank "$(get sub_rank)" --arg emergency "$(get sub_failover)" --argjson labels "$labels" \
+      '($health[0] | if .revision==$revision then . else {} end) as $h |
+       {enabled:true,stable:($rank=="stable"),emergency:($emergency=="1"),failures:($h.failures//0),switched:($h.switched//0),version:$version,successful:$successful,current:$active,revision:$revision,pin:(try ($pin|tonumber) catch null),checked:($ping|split(",")),fastest:($fastest=="1"),has_url:($url=="1"),refresh:$refresh,measured:$measured,results:[$h.rows[]? | del(.key,.fresh)],labels:$labels}' ;;
+pinned)
+    find_pin ;;
+select|auto|refresh)
+    active || { echo '{"error":"inactive"}'; exit; }
+    exec 9>"$state/lock"
+    flock -n 9 || { echo '{"error":"busy"}'; exit; }
+    case "$1" in
+    select)
+        case "$2" in ''|*[!0-9]*) echo '{"error":"invalid"}'; exit;; esac
+        printf '%s\n' "$2" | grep -Eq '^([1-9]|[1-5][0-9]|6[0-4])$' || { echo '{"error":"invalid"}'; exit; }
+        link=$(links | sed -n "${2}p")
+        [ -n "$link" ] && [ "${3:-}" = "$(digest)" ] && switch "$2" ||
+            { echo '{"error":"selection_failed"}'; exit; }
+        link_hash "$link" >"$pin.new"
+        mv "$pin.new" "$pin" ;;
+    auto)
+        rm -f "$pin" "$pin.label"
+        echo 0 >"$state/ping" ;;
+    refresh)
+        [ -n "$(get sub_url)" ] || { echo '{"error":"no_url"}'; exit; }
+        [ -z "$(uci changes podkop)" ] && pidof sing-box >/dev/null ||
+            { echo '{"error":"busy"}'; exit; }
+        echo queued >"$state/dashboard-refresh"
+        touch "$state/dashboard-request" ;;
+    esac
+    echo '{"ok":true}' ;;
+esac
